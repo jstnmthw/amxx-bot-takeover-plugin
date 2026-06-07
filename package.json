@@ -1,0 +1,32 @@
+{
+  "name": "amxx-bot-takeover-plugin",
+  "version": "1.0.0",
+  "description": "AMX Mod X plugin for Counter-Strike 1.6 — a dead player takes over a bot (CS:GO-style).",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "author": "me@justin.ly",
+  "engines": {
+    "node": ">=20"
+  },
+  "packageManager": "pnpm@10.30.3",
+  "scripts": {
+    "bootstrap": "amxxpack install --compiler",
+    "build": "amxxpack build",
+    "watch": "amxxpack build --watch",
+    "compile": "amxxpack compile",
+    "clean": "rimraf dist release",
+    "clean:all": "rimraf dist release .compiler .thirdparty .amxxpack-cache",
+    "package": "pnpm run build && tsx tools/package-release.ts",
+    "rebuild": "pnpm run clean && pnpm run build"
+  },
+  "devDependencies": {
+    "@types/archiver": "^6.0.3",
+    "@types/node": "^24.0.0",
+    "amxxpack": "^1.5.3",
+    "archiver": "^7.0.1",
+    "rimraf": "^6.0.1",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3"
+  }
+}

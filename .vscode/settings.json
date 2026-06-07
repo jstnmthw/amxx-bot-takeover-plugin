@@ -1,0 +1,15 @@
+{
+  "files.associations": {
+    "*.sma": "amxxpawn",
+    "*.inc": "amxxpawn"
+  },
+  "amxxpawn.language.includePaths": [
+    "${workspaceFolder}/.compiler/include",
+    "${workspaceFolder}/src/include"
+  ],
+  "amxxpawn.compiler.executablePath": "${workspaceFolder}/.compiler/amxxpc",
+  "[amxxpawn]": {
+    "editor.insertSpaces": false,
+    "editor.tabSize": 4
+  }
+}

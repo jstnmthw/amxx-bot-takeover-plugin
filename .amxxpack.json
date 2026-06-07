@@ -1,0 +1,37 @@
+{
+  "type": "amxmodx",
+  "compiler": {
+    "dir": "./.compiler",
+    "version": "1.10",
+    "dev": false,
+    "addons": ["cstrike"],
+    "executable": "amxxpc",
+    "config": {
+      "downloader": {
+        "distSource": "amxxdrop",
+        "useMetaFile": true
+      }
+    }
+  },
+  "thirdparty": {
+    "dir": "./.thirdparty",
+    "dependencies": []
+  },
+  "include": [],
+  "input": {
+    "scripts": ["./src/scripts"],
+    "include": ["./src/include"],
+    "assets": ["./assets"]
+  },
+  "output": {
+    "base": "./dist",
+    "plugins": "./addons/amxmodx/plugins",
+    "scripts": "./addons/amxmodx/scripting",
+    "include": "./addons/amxmodx/scripting/include",
+    "assets": "./"
+  },
+  "rules": {
+    "flatCompilation": true,
+    "rebuildDependents": true
+  }
+}
