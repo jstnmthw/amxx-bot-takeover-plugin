@@ -64,8 +64,26 @@ checking and autocompletion.
 ## Package a release
 
 ```sh
-pnpm package     # build, then assemble release/amxx-bot-takeover-plugin-v<version>/ + a .zip
+pnpm package     # build, then stage release/amxx-bot-takeover-plugin-v<version>/
+                 # and emit a .zip, a .tar.gz, and SHA256SUMS
 ```
+
+Verify a downloaded archive with `sha256sum -c SHA256SUMS`.
+
+## Releasing (CI)
+
+Releases are built and published by GitHub Actions (`.github/workflows/`):
+
+- **build** — on every PR and push to `main`, compiles the `.sma` (the Pawn compile is
+  the test, since there's no test suite) and uploads the resulting `.amxx` as a build
+  artifact.
+- **release** — when you **publish a GitHub Release**, it runs `pnpm package` and attaches
+  the `.zip`, `.tar.gz`, and `SHA256SUMS` to that release.
+
+`package.json` is the source of truth for the version: the release job fails if the
+release tag doesn't match `v<package.json version>`, so **bump `package.json` before
+tagging**. Both workflows share `.github/actions/setup` (i386 multiarch for the 32-bit
+`amxxpc`, Node/pnpm, and a cached compiler download).
 
 ## Install on your server
 

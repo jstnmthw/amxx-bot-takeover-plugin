@@ -1,0 +1,36 @@
+name: build
+
+# Compile-only CI. There is no test suite — the Pawn compile is the test, so we run
+# it on every PR and on pushes to main to catch a broken .sma before it reaches a tag.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup
+
+      - name: Type-check tooling
+        run: pnpm exec tsc --noEmit
+
+      - name: Compile plugin
+        run: pnpm build
+
+      - name: Upload compiled plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: takeover-amxx-${{ github.sha }}
+          path: dist/addons/amxmodx/plugins/takeover.amxx
+          if-no-files-found: error

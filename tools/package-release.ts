@@ -7,6 +7,7 @@
  */
 import { mkdir, copyFile, writeFile, rm, stat, readFile } from 'node:fs/promises';
 import { createWriteStream } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import archiver from 'archiver';
@@ -30,10 +31,15 @@ async function exists(p: string): Promise<boolean> {
   }
 }
 
-function zipDir(srcDir: string, outPath: string): Promise<void> {
+function archiveDir(
+  srcDir: string,
+  outPath: string,
+  format: archiver.Format,
+  options: archiver.ArchiverOptions,
+): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const output = createWriteStream(outPath);
-    const archive = archiver('zip', { zlib: { level: 9 } });
+    const archive = archiver(format, options);
     output.on('close', () => {
       resolve();
     });
@@ -43,6 +49,10 @@ function zipDir(srcDir: string, outPath: string): Promise<void> {
     archive.directory(srcDir, false);
     void archive.finalize();
   });
+}
+
+async function sha256(file: string): Promise<string> {
+  return createHash('sha256').update(await readFile(file)).digest('hex');
 }
 
 async function main(): Promise<void> {
@@ -98,12 +108,24 @@ async function main(): Promise<void> {
   await writeFile(path.join(stageRoot, 'INSTALL.txt'), installText, 'utf8');
 
   const zipPath = path.join(PATHS.releaseDir, `${releaseName}.zip`);
-  await zipDir(stageRoot, zipPath);
+  const tarballPath = path.join(PATHS.releaseDir, `${releaseName}.tar.gz`);
+  await archiveDir(stageRoot, zipPath, 'zip', { zlib: { level: 9 } });
+  await archiveDir(stageRoot, tarballPath, 'tar', { gzip: true, gzipOptions: { level: 9 } });
+
+  // Checksums for the archives, so server admins can verify a download with
+  // `sha256sum -c SHA256SUMS`. Two-space separator = coreutils text-mode format.
+  const sumsPath = path.join(PATHS.releaseDir, 'SHA256SUMS');
+  const sumLines = await Promise.all(
+    [zipPath, tarballPath].map(async (a) => `${await sha256(a)}  ${path.basename(a)}`),
+  );
+  await writeFile(sumsPath, sumLines.join('\n') + '\n', 'utf8');
 
   const pluginStat = await stat(path.join(addons, 'plugins', 'takeover.amxx'));
   console.log('✓ Release packaged');
   console.log(`    folder: ${stageRoot}`);
   console.log(`    zip:    ${zipPath}`);
+  console.log(`    tar.gz: ${tarballPath}`);
+  console.log(`    sums:   ${sumsPath}`);
   console.log(`    plugin: takeover.amxx (${String(pluginStat.size)} bytes)`);
   console.log('');
   console.log('Install: copy the addons/ tree into your server, add `takeover.amxx` to');

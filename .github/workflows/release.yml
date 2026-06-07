@@ -1,0 +1,44 @@
+name: release
+
+# Publish artifacts when you publish a GitHub Release. Draft the release in the UI
+# (pick the tag + write notes), hit publish, and this attaches the built archives to it.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write          # needed to upload assets to the release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - uses: ./.github/actions/setup
+
+      # package.json is the source of truth for the artifact version. Fail loudly if
+      # the release tag doesn't match, so v1.0.0 archives never ship under a v1.1.0 tag.
+      - name: Verify tag matches package.json version
+        run: |
+          pkg="v$(node -p "require('./package.json').version")"
+          tag="${{ github.event.release.tag_name }}"
+          if [ "$pkg" != "$tag" ]; then
+            echo "::error::Release tag '$tag' does not match package.json version '$pkg'. Bump package.json or retag."
+            exit 1
+          fi
+
+      - name: Package release
+        run: pnpm package
+
+      - name: Attach artifacts to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.release.tag_name }}
+          fail_on_unmatched_files: true
+          files: |
+            release/*-v*.zip
+            release/*-v*.tar.gz
+            release/SHA256SUMS

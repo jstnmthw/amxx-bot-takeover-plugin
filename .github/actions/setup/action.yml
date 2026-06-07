@@ -1,0 +1,46 @@
+name: Set up AMXX build
+description: >
+  Prepare a runner to compile the Pawn plugin: enable i386 multiarch (amxxpc is a
+  32-bit binary), install Node/pnpm and dependencies, and fetch the AMXX 1.10
+  compiler (cached between runs). Assumes the repo is already checked out.
+
+runs:
+  using: composite
+  steps:
+    - name: Enable i386 multiarch (amxxpc is 32-bit)
+      shell: bash
+      run: |
+        sudo dpkg --add-architecture i386
+        sudo apt-get update
+        sudo apt-get install -y libc6:i386 lib32gcc-s1 lib32stdc++6
+
+    - name: Set up pnpm
+      uses: pnpm/action-setup@v4
+
+    - name: Set up Node
+      uses: actions/setup-node@v4
+      with:
+        node-version-file: .nvmrc
+        cache: pnpm
+
+    - name: Install dependencies
+      shell: bash
+      run: pnpm install --frozen-lockfile
+
+    # The AMXX compiler is downloaded from amxmodx.org by `pnpm bootstrap` — the one
+    # external dependency of the build. Cache it so a flaky/unreachable host doesn't
+    # break CI and we don't re-download every run. Keyed on the AMXX version in
+    # .amxxpack.json; bump the suffix to force a refresh.
+    - name: Cache AMXX compiler
+      id: amxx-cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          .compiler
+          .thirdparty
+        key: amxx-compiler-1.10-${{ runner.os }}-v1
+
+    - name: Download AMXX compiler
+      if: steps.amxx-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: pnpm bootstrap
