@@ -41,19 +41,33 @@ enum {
 #define TASKID_APPLY    3000
 #define TASKID_FIXUP    4000
 #define TASKID_STRIP    5000
+#define TASKID_UNFREEZE 6000
 
 #define DEBOUNCE_TIME 0.15
+
+// Movement-lock flag (engine constant); guard in case an include already has it.
+#if !defined FL_FROZEN
+    #define FL_FROZEN (1<<16)
+#endif
+
+// "Don't render this entity" effect flag; used to hide the silent-killed bot's
+// dead body so no corpse is visible where the player lands. Guard like above.
+#if !defined EF_NODRAW
+    #define EF_NODRAW (1<<7)
+#endif
 
 // --- cvar pointers --------------------------------------------------------
 new g_pEnabled, g_pDelay, g_pKey, g_pRepeat, g_pSelect;
 new g_pAdoptName, g_pAdoptModel, g_pHealthMode;
-new g_pHintRepeat, g_pMinBots, g_pStripOnSurvive;
+new g_pHintRepeat, g_pMinBots, g_pStripOnSurvive, g_pDebug;
+new g_pBotMode, g_pFreeze;
 
 // --- global state ---------------------------------------------------------
 new bool:g_bRoundActive;
 new bool:g_bWarmup;
 new g_iKeyBit;
 new g_hudSync;
+new g_iSilenceBot;   // entity whose sounds are suppressed during a silent-kill (0 = none)
 
 // --- per-player state -----------------------------------------------------
 new g_iState[MAX_PLAYERS + 1];
@@ -61,6 +75,7 @@ new g_iChosenBot[MAX_PLAYERS + 1];           // reserved for future use
 new Float:g_fOfferAt[MAX_PLAYERS + 1];
 new g_iTakeoverCount[MAX_PLAYERS + 1];
 new bool:g_bKeyDown[MAX_PLAYERS + 1];
+new g_iDbgLastButtons[MAX_PLAYERS + 1];      // debug: last logged button bitmask while offering
 new Float:g_fDeathOrigin[MAX_PLAYERS + 1][3];
 new bool:g_bBotConsumed[MAX_PLAYERS + 1];    // indexed by bot entity index
 new bool:g_bTookOver[MAX_PLAYERS + 1];       // took over a bot this round (for end-of-round gear reset)
@@ -132,8 +147,8 @@ public plugin_init() {
     register_dictionary("takeover.txt");
 
     g_pEnabled     = create_cvar("takeover_enabled", "1", _, "Enable the bot takeover feature");
-    g_pDelay       = create_cvar("takeover_delay", "2.0", _, "Death-cam seconds before the takeover hint appears");
-    g_pKey         = create_cvar("takeover_key", "attack2", _, "Confirm key: attack, attack2, jump, duck, use, reload");
+    g_pDelay       = create_cvar("takeover_delay", "3.0", _, "Death-cam seconds before the takeover hint appears and the key is accepted");
+    g_pKey         = create_cvar("takeover_key", "reload", _, "Confirm key: attack, attack2, jump, duck, use, reload");
     g_pRepeat      = create_cvar("takeover_repeat", "1", _, "1=every death while bots remain, 0=once per round, N=cap per round");
     g_pSelect      = create_cvar("takeover_select", "1", _, "Bot pick: 0 random, 1 nearest-to-death, 2 lowest-HP, 3 highest-HP");
     g_pAdoptName   = create_cvar("takeover_adopt_name", "0", _, "1=rename player to the bot's name");
@@ -142,11 +157,23 @@ public plugin_init() {
     g_pHintRepeat  = create_cvar("takeover_hint_repeat", "1.0", _, "Re-send the hint every N seconds while the offer is open (0=once)");
     g_pMinBots     = create_cvar("takeover_min_bots", "0", _, "Do not offer if it would drop alive team bots to <= this");
     g_pStripOnSurvive = create_cvar("takeover_strip_on_survive", "1", _, "1=if a player survives the round in a taken-over body, reset them to a default loadout next round (you still died, economically)");
+    g_pDebug       = create_cvar("takeover_debug", "0", _, "1=log takeover diagnostics to server console + the dead player's chat (for troubleshooting key capture)");
+    g_pBotMode     = create_cvar("takeover_bot_mode", "0", _, "Taken-over bot: 0=silent kill (no kill-feed/corpse/death scored, stays on team, respawns next round), 1=kick (remove from server)");
+    g_pFreeze      = create_cvar("takeover_freeze", "0.75", _, "Seconds to freeze the player in place right after taking over a body (0=disabled)");
 
     hook_cvar_change(g_pKey, "OnKeyCvarChanged");
 
     RegisterHam(Ham_Killed, "player", "fwHamKilled", 1);
+    // Two independent reads of the dead player's input: CmdStart sees the raw
+    // usercmd buttons, PlayerPreThink sees pev_button. Whichever the engine
+    // populates for an observer, the keypress is caught. The state latch in
+    // tryTakeover() makes the redundant path a harmless no-op.
     register_forward(FM_CmdStart, "fwCmdStart");
+    register_forward(FM_PlayerPreThink, "fwPreThink");
+    // Lets us mute the death/drop sounds of a bot during its silent-kill so the
+    // takeover is truly silent (see fwEmitSound + taskDoTakeover). Cheap: the
+    // handler early-returns on every sound unless a silent-kill is in progress.
+    register_forward(FM_EmitSound, "fwEmitSound");
 
     register_event("HLTV", "fwNewRound", "a", "1=0", "2=0");
     register_logevent("fwRoundStart", 2, "1=Round_Start");
@@ -176,6 +203,7 @@ public client_disconnected(id) {
 // =========================================================================
 public OnKeyCvarChanged(pcvar, const oldValue[], const newValue[]) {
     g_iKeyBit = keyNameToBit(newValue);
+    debugMsg(0, "key cvar changed '%s' -> '%s' (bit=%d)", oldValue, newValue, g_iKeyBit);
 }
 
 resolveKeyBit() {
@@ -191,7 +219,35 @@ keyNameToBit(const name[]) {
     if (equali(name, "duck"))    return IN_DUCK;
     if (equali(name, "use"))     return IN_USE;
     if (equali(name, "reload"))  return IN_RELOAD;
-    return IN_ATTACK2;
+    return IN_USE;
+}
+
+// Map the logical key name to the physical key most players have it bound to,
+// so the hint reads "Press [E]" instead of the cryptic "Press [use]". Falls
+// back to the raw name for anything unrecognized.
+keyDisplayName(const name[], out[], len) {
+    if (equali(name, "attack"))  { copy(out, len, "MOUSE1"); return; }
+    if (equali(name, "attack2")) { copy(out, len, "MOUSE2"); return; }
+    if (equali(name, "jump"))    { copy(out, len, "SPACE");  return; }
+    if (equali(name, "duck"))    { copy(out, len, "CTRL");   return; }
+    if (equali(name, "use"))     { copy(out, len, "E");      return; }
+    if (equali(name, "reload"))  { copy(out, len, "R");      return; }
+    copy(out, len, name);
+}
+
+// Diagnostics sink. Off unless takeover_debug is set. Echoes to the server
+// console (log_amx) and, when id is a real player, to that player's chat so a
+// tester can read the trace on their own screen. Pass id 0 for non-player logs.
+debugMsg(id, const fmt[], any:...) {
+    if (!get_pcvar_num(g_pDebug))
+        return;
+
+    new msg[192];
+    vformat(msg, charsmax(msg), fmt, 3);
+
+    log_amx("[takeover] (id %d) %s", id, msg);
+    if (id >= 1 && id <= MAX_PLAYERS && is_user_connected(id))
+        client_print(id, print_chat, "[takeover] %s", msg);
 }
 
 // =========================================================================
@@ -230,6 +286,7 @@ public fwRoundEnd() {
 
     for (new i = 1; i <= MAX_PLAYERS; i++) {
         if (g_iState[i] == STATE_DEATHCAM || g_iState[i] == STATE_OFFER) {
+            debugMsg(i, "offer CLOSED: round ended");
             clearPlayer(i);
         }
     }
@@ -293,7 +350,11 @@ public taskStartOffer(taskid) {
     g_iState[id] = STATE_OFFER;
     g_fOfferAt[id] = get_gametime();
     g_bKeyDown[id] = false;
+    g_iDbgLastButtons[id] = -1;
     showHint(id);
+
+    debugMsg(id, "offer OPEN (key bit=%d, bots=%d) — press your key now",
+             g_iKeyBit, countAliveTeamBots(team));
 
     new Float:rep = get_pcvar_float(g_pHintRepeat);
     if (rep > 0.0) {
@@ -306,12 +367,15 @@ public taskHint(taskid) {
     new id = taskid - TASKID_HINT;
 
     if (!is_user_connected(id) || is_user_alive(id) || g_iState[id] != STATE_OFFER) {
+        debugMsg(id, "offer CLOSED by hint task (connected=%d alive=%d state=%d)",
+                 is_user_connected(id), is_user_alive(id), g_iState[id]);
         clearPlayer(id);
         return;
     }
 
     new CsTeams:team = cs_get_user_team(id);
     if (countAliveTeamBots(team) <= get_pcvar_num(g_pMinBots)) {
+        debugMsg(id, "offer CLOSED by hint task: no teammate bots alive");
         clearPlayer(id);
         client_print(id, print_center, "%L", id, "TAKEOVER_NO_BOTS");
         return;
@@ -324,33 +388,77 @@ showHint(id) {
     new keyName[16];
     get_pcvar_string(g_pKey, keyName, charsmax(keyName));
 
-    new msg[192];
-    formatex(msg, charsmax(msg), "%L", id, "TAKEOVER_HINT", keyName);
+    new keyLabel[16];
+    keyDisplayName(keyName, keyLabel, charsmax(keyLabel));
 
-    set_hudmessage(0, 200, 120, -1.0, 0.72, 0, 0.0, 3.0, 0.1, 0.3, -1);
+    new msg[192];
+    formatex(msg, charsmax(msg), "%L", id, "TAKEOVER_HINT", keyLabel);
+
+    set_hudmessage(0, 200, 120, -1.0, 0.80, 0, 0.0, 3.0, 0.1, 0.3, -1);
     ShowSyncHudMsg(id, g_hudSync, "%s", msg);
 }
 
 // =========================================================================
 //  Keypress capture (dead players are observers — the engine still runs
-//  their usercmds, so FM_CmdStart sees their buttons every frame)
+//  their usercmds, so the buttons are readable every frame). We read them two
+//  ways for robustness: the usercmd handle in CmdStart and pev_button in
+//  PlayerPreThink. Whichever the engine populates for an observer wins; the
+//  state latch in tryTakeover() keeps the second one from double-firing.
 // =========================================================================
 public fwCmdStart(id, uc_handle, seed) {
     if (id < 1 || id > MAX_PLAYERS || g_iState[id] != STATE_OFFER)
         return FMRES_IGNORED;
 
-    new buttons = get_uc(uc_handle, UC_Buttons);
+    new ucButtons  = get_uc(uc_handle, UC_Buttons);
+    new pevButtons = pev(id, pev_button);
+    new buttons    = ucButtons | pevButtons;
+
+    // Diagnostics: log whenever the combined bitmask changes, so we can see
+    // whether the press reaches the server at all and which read sees it.
+    if (buttons != g_iDbgLastButtons[id]) {
+        g_iDbgLastButtons[id] = buttons;
+        debugMsg(id, "cmdstart uc=%d pev=%d keybit=%d match=%d",
+                 ucButtons, pevButtons, g_iKeyBit, (buttons & g_iKeyBit) ? 1 : 0);
+    }
+
+    checkTakeoverKey(id, buttons, "cmdstart");
+    return FMRES_IGNORED;
+}
+
+public fwPreThink(id) {
+    if (id < 1 || id > MAX_PLAYERS || g_iState[id] != STATE_OFFER)
+        return FMRES_IGNORED;
+
+    checkTakeoverKey(id, pev(id, pev_button), "prethink");
+    return FMRES_IGNORED;
+}
+
+// Mute the death/weapon-drop sounds of the bot being silently killed. Active
+// only for the single synchronous user_silentkill() call (g_iSilenceBot is set
+// around it and cleared immediately after), so every other sound passes through.
+public fwEmitSound(entity, channel, const sample[], Float:volume, Float:attenuation, flags, pitch) {
+    if (g_iSilenceBot && entity == g_iSilenceBot)
+        return FMRES_SUPERCEDE;
+    return FMRES_IGNORED;
+}
+
+// Rising-edge detection of the configured key. Shared by both input forwards;
+// callers pass the button bitmask they read and a label for diagnostics.
+checkTakeoverKey(id, buttons, const src[]) {
+    if (g_iState[id] != STATE_OFFER)
+        return;
+
     new bool:down = (buttons & g_iKeyBit) != 0;
 
     if (down && !g_bKeyDown[id]) {
         g_bKeyDown[id] = true;
-        if (get_gametime() - g_fOfferAt[id] >= DEBOUNCE_TIME)
+        if (get_gametime() - g_fOfferAt[id] >= DEBOUNCE_TIME) {
+            debugMsg(id, "key DETECTED via %s (buttons=%d) -> takeover", src, buttons);
             tryTakeover(id);
+        }
     } else if (!down) {
         g_bKeyDown[id] = false;
     }
-
-    return FMRES_IGNORED;
 }
 
 tryTakeover(id) {
@@ -371,6 +479,7 @@ public taskDoTakeover(taskid) {
     new id = taskid - TASKID_APPLY;
 
     if (!isTakeoverValid(id)) {
+        debugMsg(id, "takeover ABORTED: not valid (enabled/round/warmup/connected/alive/team)");
         g_iState[id] = STATE_NONE;
         return;
     }
@@ -378,38 +487,80 @@ public taskDoTakeover(taskid) {
     new CsTeams:team = cs_get_user_team(id);
     new bot = selectBot(team, g_fDeathOrigin[id]);
     if (bot == 0) {
+        debugMsg(id, "takeover ABORTED: selectBot found no teammate bot");
         g_iState[id] = STATE_NONE;
         client_print(id, print_center, "%L", id, "TAKEOVER_NO_BOTS");
         return;
     }
 
+    debugMsg(id, "takeover proceeding: bot=%d", bot);
+
     g_bBotConsumed[bot] = true;
 
-    // 1. Snapshot the bot (read-only — must happen before the kick).
+    // 1. Snapshot the bot (read-only — must happen before it is removed).
     snapshotBot(id, bot);
 
-    // 2. Kick the bot. server_cmd is queued and runs at end of frame.
-    new userid = get_user_userid(bot);
-    server_cmd("kick #%d", userid);
-
-    // 3. Preserve the player's OWN money across the respawn — they keep their
+    // 2. Preserve the player's OWN money across the respawn — they keep their
     //    economy; only the bot's body/weapons are adopted, not its cash.
     g_savedMoney[id] = cs_get_user_money(id);
 
-    // 4. Respawn the (dead) player. Clear observer state first.
+    // 3. Respawn the (dead) player FIRST, while the bot is still alive. Removing
+    //    the bot before the player materializes would leave the team with zero
+    //    alive members at that instant — and CS ends the round the moment a team
+    //    is emptied. Spawning the player first keeps the team's alive count >= 1
+    //    throughout, so even taking over the team's LAST bot never ends the
+    //    round. Clear observer state first.
     set_pev(id, pev_iuser1, 0);
     set_pev(id, pev_iuser2, 0);
     set_pev(id, pev_iuser3, 0);
     ExecuteHamB(Ham_CS_RoundRespawn, id);
 
+    // 4. Remove the bot from the round (now safe — the player is alive on the
+    //    team). Slay (default) leaves it on the team so it takes a death this
+    //    round and respawns next round — its score is kept instead of being
+    //    churned into a fresh 0-score replacement. Kick removes it from the
+    //    server entirely (legacy behavior).
+    if (get_pcvar_num(g_pBotMode) == 1) {
+        new userid = get_user_userid(bot);
+        // The kick is queued to end-of-frame, so the live bot is still solid when
+        // we teleport the player onto its spot in step 5. Make it non-solid now to
+        // avoid that one-frame overlap. (Silent kill already does this via Killed.)
+        set_pev(bot, pev_solid, SOLID_NOT);
+        server_cmd("kick #%d", userid);   // queued, runs at end of frame
+    } else {
+        // Silent kill, made truly silent: strip the bot's weapons first so the
+        // death doesn't drop a weapon box where the player lands; mute its death
+        // sounds for the duration of the kill (fwEmitSound); then hide the dead
+        // body with EF_NODRAW so there is no corpse / death animation on screen.
+        // No kill-feed line, no death scored — the bot keeps its scoreboard and
+        // respawns next round (Spawn() clears EF_NODRAW for us).
+        strip_user_weapons(bot);
+        g_iSilenceBot = bot;
+        user_silentkill(bot);
+        g_iSilenceBot = 0;
+        // Killed() already set the dead body SOLID_NOT; assert it so the player
+        // can never collide with the corpse when teleporting onto the spot.
+        set_pev(bot, pev_solid, SOLID_NOT);
+        set_pev(bot, pev_effects, pev(bot, pev_effects) | EF_NODRAW);
+    }
+
     // 5. Apply the snapshot onto the now-alive player.
     applySnapshot(id);
 
-    // 6. Re-assert HUD-sensitive state shortly after (first-respawn HUD quirk).
+    // 6. Briefly freeze the new body so the player can orient before moving —
+    //    stops them acting on the instant-respawn frame (anti-abuse / anti-stuck).
+    new Float:freeze = get_pcvar_float(g_pFreeze);
+    if (freeze > 0.0) {
+        set_pev(id, pev_flags, pev(id, pev_flags) | FL_FROZEN);
+        remove_task(TASKID_UNFREEZE + id);
+        set_task(freeze, "taskUnfreeze", TASKID_UNFREEZE + id);
+    }
+
+    // 7. Re-assert HUD-sensitive state shortly after (first-respawn HUD quirk).
     remove_task(TASKID_FIXUP + id);
     set_task(0.1, "taskFixupSpawn", TASKID_FIXUP + id);
 
-    // 7. Done.
+    // 8. Done.
     g_iState[id] = STATE_NONE;
     g_iTakeoverCount[id]++;
     g_bTookOver[id] = true;
@@ -425,6 +576,13 @@ bool:isTakeoverValid(id) {
 
     new CsTeams:team = cs_get_user_team(id);
     return (team == CS_TEAM_T || team == CS_TEAM_CT);
+}
+
+// cs_get_user_bpammo / cs_set_user_bpammo raise a native error for weapons that
+// have no ammo type at all — the knife and the C4. Everything else (including
+// grenades, whose bpammo is the count carried) is safe.
+bool:weaponHasBpAmmo(csw) {
+    return (csw >= 1 && csw <= CSW_P90 && csw != CSW_KNIFE && csw != CSW_C4);
 }
 
 snapshotBot(id, bot) {
@@ -449,7 +607,7 @@ snapshotBot(id, bot) {
         g_snapWeapons[id][k] = csw;
         g_snapClip[id][k] = -1;
 
-        if (csw >= 1 && csw <= CSW_P90) {
+        if (weaponHasBpAmmo(csw)) {
             g_snapBpAmmo[id][k] = cs_get_user_bpammo(bot, csw);
             if (g_bWeaponHasClip[csw]) {
                 new went = findWeaponEnt(bot, g_szWeaponNames[csw]);
@@ -510,7 +668,8 @@ applySnapshot(id) {
         if (went <= 0)
             went = findWeaponEnt(id, g_szWeaponNames[csw]);
 
-        cs_set_user_bpammo(id, csw, g_snapBpAmmo[id][k]);
+        if (weaponHasBpAmmo(csw))
+            cs_set_user_bpammo(id, csw, g_snapBpAmmo[id][k]);
 
         if (went > 0 && g_bWeaponHasClip[csw] && g_snapClip[id][k] >= 0)
             cs_set_weapon_ammo(went, g_snapClip[id][k]);
@@ -546,6 +705,17 @@ public taskFixupSpawn(taskid) {
     cs_set_user_money(id, cs_get_user_money(id), 1);
 }
 
+// Lift the post-takeover movement freeze once the player has had a moment to
+// orient. Respawning next round clears FL_FROZEN anyway, so a missed task here
+// can never leave a player stuck across rounds.
+public taskUnfreeze(taskid) {
+    new id = taskid - TASKID_UNFREEZE;
+    if (!is_user_connected(id) || !is_user_alive(id))
+        return;
+
+    set_pev(id, pev_flags, pev(id, pev_flags) & ~FL_FROZEN);
+}
+
 // Next round after a takeover: reset the survivor to a normal post-death loadout
 // (knife + default pistol, no armor, no grenades) so the borrowed bot kit does
 // not carry over. Money is untouched — they rebuy in freeze time like anyone
@@ -571,8 +741,6 @@ public taskStripGear(taskid) {
         give_item(id, "weapon_usp");
         cs_set_user_bpammo(id, CSW_USP, 100);
     }
-
-    client_print(id, print_chat, "%L", id, "TAKEOVER_GEAR_RESET");
 }
 
 // =========================================================================
@@ -677,4 +845,5 @@ clearPlayer(id) {
     remove_task(TASKID_HINT + id);
     remove_task(TASKID_APPLY + id);
     remove_task(TASKID_FIXUP + id);
+    remove_task(TASKID_UNFREEZE + id);
 }

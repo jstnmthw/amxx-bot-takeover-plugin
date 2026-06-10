@@ -86,9 +86,17 @@ The flow, with the indirection that matters:
 4. On keypress → `tryTakeover` → state `SWAPPING` → defer `taskDoTakeover` one beat (so the swap
    runs after the input frame).
 5. `taskDoTakeover` is the core: `selectBot` (same-team only — this is the *sole* enemy-takeover
-   guard) → `snapshotBot` (read pos/health/armor/weapons/ammo **before** kicking) →
-   `kick #userid` → `Ham_CS_RoundRespawn` the dead player → `applySnapshot` onto the now-alive
-   body → `taskFixupSpawn` re-asserts HUD/angle quirks a beat later.
+   guard) → `snapshotBot` (read pos/health/armor/weapons/ammo **before** removing the bot) →
+   `Ham_CS_RoundRespawn` the dead player **first** (so the team is never empty when the bot
+   leaves — taking over the team's last bot would otherwise eliminate the team and end the
+   round) → remove the bot (silent kill, or `kick #userid` in mode 1) → `applySnapshot` onto the
+   now-alive body → `taskFixupSpawn` re-asserts HUD/angle quirks a beat later.
+
+   The silent kill (`takeover_bot_mode 0`) is made *truly* silent: the bot's weapons are
+   stripped before the kill (no dropped weapon box), its death sounds are muted via an
+   `FM_EmitSound` hook (`fwEmitSound`, gated by `g_iSilenceBot`), and its dead body is hidden
+   with `EF_NODRAW` (cleared automatically when the bot respawns next round). So there is no
+   corpse, death animation, or sound where the player lands.
 
 Cross-cutting rules to preserve when editing:
 
