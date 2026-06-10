@@ -84,6 +84,7 @@ new bool:g_bTookOver[MAX_PLAYERS + 1];       // took over a bot this round (for 
 new Float:g_snapOrigin[MAX_PLAYERS + 1][3];
 new Float:g_snapAngles[MAX_PLAYERS + 1][3];
 new Float:g_snapVelocity[MAX_PLAYERS + 1][3];
+new bool:g_snapDucking[MAX_PLAYERS + 1];     // bot was crouched — replay the stance so the player isn't buried in the floor
 new g_snapHealth[MAX_PLAYERS + 1];
 new g_snapArmor[MAX_PLAYERS + 1];
 new g_snapArmorType[MAX_PLAYERS + 1];
@@ -590,6 +591,12 @@ snapshotBot(id, bot) {
     pev(bot, pev_angles,   g_snapAngles[id]);
     pev(bot, pev_velocity, g_snapVelocity[id]);
 
+    // A crouching bot's origin sits ~18u below a standing one (it's centered on
+    // the shorter duck hull, with the feet on the floor). Record the stance so
+    // applySnapshot can place the player with the matching hull — otherwise the
+    // standing hull's feet end up 18u underground and the player is stuck.
+    g_snapDucking[id] = (pev(bot, pev_flags) & FL_DUCKING) != 0;
+
     g_snapHealth[id] = get_user_health(bot);
 
     new CsArmorType:armorType;
@@ -629,6 +636,20 @@ snapshotBot(id, bot) {
 }
 
 applySnapshot(id) {
+    // --- stance: replay the bot's crouch BEFORE placing the body ---
+    // The respawn just gave the player the standing hull (mins z -36). The bot's
+    // snapshot origin, if it was crouching, is the lowered crouch origin (centered
+    // on the duck hull, mins z -18). Dropping the standing hull there buries the
+    // feet 18u underground -> the player is stuck. Switch to the duck hull + flag
+    // + view offset first, so the body lands feet-on-floor at the crouch origin.
+    // The engine then stands the player up next frame if there's headroom, or
+    // keeps them crouched under a low ceiling — either way, never stuck.
+    if (g_snapDucking[id]) {
+        set_pev(id, pev_flags, pev(id, pev_flags) | FL_DUCKING);
+        set_pev(id, pev_view_ofs, Float:{0.0, 0.0, 12.0});   // VEC_DUCK_VIEW
+        engfunc(EngFunc_SetSize, id, Float:{-16.0, -16.0, -18.0}, Float:{16.0, 16.0, 18.0});
+    }
+
     // --- placement / physics ---
     engfunc(EngFunc_SetOrigin, id, g_snapOrigin[id]);
     set_pev(id, pev_angles,   g_snapAngles[id]);
@@ -676,9 +697,23 @@ applySnapshot(id) {
     }
 
     // --- active weapon ---
+    // Don't deploy the active weapon here. The Deploy that already ran at give_item
+    // time (above) happened BEFORE its clip was set below full, and the client seeds
+    // its predicted clip from that Deploy and then holds it. A borrowed weapon with a
+    // partial clip (e.g. 5/30) then refuses to reload until the player fires once
+    // (firing forces a client prediction-error correction that snaps the clip back to
+    // reality). Instead hold the knife now; taskFixupSpawn switches to the real weapon
+    // a beat later — that deferred switch is a *fresh* Deploy that runs AFTER the clip
+    // is set, so the client re-seeds the correct clip and reload works immediately.
+    // The player is frozen meanwhile, so the brief knife is unnoticeable. Non-clip
+    // actives (knife/grenade/c4) have no clip to mispredict — deploy them directly.
     new active = g_snapActive[id];
-    if (active >= 1 && active <= CSW_P90 && g_szWeaponNames[active][0] != EOS)
-        engclient_cmd(id, g_szWeaponNames[active]);
+    if (active >= 1 && active <= CSW_P90 && g_szWeaponNames[active][0] != EOS) {
+        if (g_bWeaponHasClip[active])
+            engclient_cmd(id, "weapon_knife");
+        else
+            engclient_cmd(id, g_szWeaponNames[active]);
+    }
 
     // --- cosmetics ---
     if (get_pcvar_num(g_pAdoptModel) && g_snapModel[id][0] != EOS)
@@ -697,6 +732,10 @@ public taskFixupSpawn(taskid) {
 
     set_pev(id, pev_fixangle, 1);
 
+    // Deploy the real active weapon now. applySnapshot left a clip weapon on the
+    // knife on purpose, so this is a *fresh* Deploy that runs after the clip was set
+    // — it re-seeds the client's predicted clip so a partial-clip weapon (e.g. 5/30)
+    // reloads immediately instead of only after the first shot. See applySnapshot.
     new active = g_snapActive[id];
     if (active >= 1 && active <= CSW_P90 && g_szWeaponNames[active][0] != EOS)
         engclient_cmd(id, g_szWeaponNames[active]);
